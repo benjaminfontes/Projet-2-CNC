@@ -1,0 +1,50 @@
+# Grand Angle 2.0 : mise à jour automatique du catalogue
+# Chaque nuit, reconstruit catalogue/films.csv à partir d'IMDb et de l'API TMDB,
+# puis l'enregistre dans le dépôt. Streamlit Cloud redémarre alors l'application avec le nouveau catalogue.
+
+name: Mise à jour du catalogue
+
+on:
+  schedule:
+    - cron: "17 3 * * *"     # tous les jours à 3 h 17 UTC (4 h 17 à Paris en hiver)
+  workflow_dispatch:          # bouton « Run workflow » pour lancer à la main
+
+permissions:
+  contents: write             # autorise le robot à enregistrer le nouveau catalogue
+
+jobs:
+  catalogue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Installer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Installer les bibliothèques
+        run: pip install pandas requests python-dotenv
+
+      - name: Construire le catalogue
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: python pipeline/construire_catalogue.py
+        timeout-minutes: 300   # laisse le temps à l'étape suivante d'enregistrer le cache
+
+      # Même en cas d'échec ou d'interruption, on garde le cache TMDB déjà rempli :
+      # le passage suivant reprendra là où celui-ci s'est arrêté
+      - name: Enregistrer le catalogue s'il a changé
+        if: always()
+        run: |
+          git config user.name "grand-angle-bot"
+          git config user.email "grand-angle-bot@users.noreply.github.com"
+          git add catalogue/
+          if git diff --cached --quiet; then
+            echo "Catalogue inchangé."
+          else
+            git commit -m "Mise à jour automatique du catalogue ($(date +%Y-%m-%d))"
+            git push
+          fi

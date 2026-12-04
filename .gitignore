@@ -1,9 +1,6 @@
 .venv/
 __pycache__/
-.env
-data/
 .ipynb_checkpoints/
-TMDB_movie_dataset_v11.csv
-catalogue_films.csv
-1b_brief_projet_2_recommandation_film.pdf
-2b_guide_donnees_projet_2.pdf
+.env
+.streamlit/secrets.toml
+data/

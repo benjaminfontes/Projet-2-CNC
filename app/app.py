@@ -1,6 +1,9 @@
 """
-Grand Angle — Le ciné à la carte
+Grand Angle 2.0 — Le ciné à la carte (catalogue élargi, mis à jour automatiquement)
 Application Streamlit : choisir un film selon son émotion (6 salles = 6 émotions).
+
+Le catalogue (catalogue/films.csv) est reconstruit chaque nuit par pipeline/construire_catalogue.py
+(GitHub Actions). L'application relit le fichier dès qu'il change.
 
 Lancement, depuis la racine du projet :
     streamlit run app/app.py
@@ -23,6 +26,8 @@ st.set_page_config(page_title="Grand Angle", page_icon="🎬", layout="wide")
 
 # Chemin calculé depuis app.py : fonctionne quel que soit le dossier de lancement
 FICHIER = Path(__file__).parent.parent / "catalogue" / "films.csv"
+FICHIER_DATE = Path(__file__).parent.parent / "catalogue" / "derniere_mise_a_jour.txt"
+NOTE_MINIMALE = 7.0          # seuil du catalogue (voir pipeline/construire_catalogue.py)
 
 LOGO = Path(__file__).parent / "assets" / "logo_grand_angle.png"
 
@@ -59,7 +64,10 @@ AFFICHE_VIDE = "https://placehold.co/500x750/1f1f1f/777777?text=Affiche%0Aindisp
 
 def html(code):
     """Affiche du HTML. Les lignes sont aplaties : sinon Markdown prend le HTML indenté pour du code."""
-    st.markdown(" ".join(ligne.strip() for ligne in code.splitlines()), unsafe_allow_html=True)
+    lignes_nettoyees = []
+    for ligne in code.splitlines():
+        lignes_nettoyees.append(ligne.strip())
+    st.markdown(" ".join(lignes_nettoyees), unsafe_allow_html=True)
 
 # =============================================================================
 # 2. STYLE « SALLE DE CINÉMA »
@@ -179,8 +187,9 @@ components.html(
 # =============================================================================
 
 
-@st.cache_data
-def charger_donnees(chemin):
+@st.cache_data(ttl=3600)
+def charger_donnees(chemin, date_modification):
+    """date_modification ne sert qu'au cache : si le fichier change, Streamlit le relit."""
     df = pd.read_csv(chemin)
     C = df["note_moyenne"].mean()
     m = df["nombre_votes"].median()
@@ -192,6 +201,16 @@ def charger_donnees(chemin):
     for col in ["acteurs", "realisateurs", "production_countries", "genres"]:
         df[col] = df[col].fillna("")
     return df
+
+
+@st.cache_data
+def libelles_recherche(df):
+    """« Titre (année) » pour chaque film, calculé une seule fois (le catalogue compte des milliers de films)."""
+    libelles = {}
+    for tconst, titre, annee in zip(df["tconst"], df["titre_affiche"], df["annee_sortie"]):
+        libelles[tconst] = f"{titre} ({annee})"
+    return libelles
+
 
 @st.cache_data
 def listes_options(df):
@@ -217,15 +236,25 @@ def preparer_modele(df):
 def valeurs_uniques(serie, separateur):
     """Liste triée des valeurs d'une colonne multi-valeurs (ex. 'Drama,Crime')."""
     valeurs = serie.str.split(separateur).explode().str.strip()
-    return sorted(v for v in valeurs.dropna().unique() if v)
+    valeurs_gardees = []
+    for valeur in valeurs.dropna().unique():
+        if valeur:
+            valeurs_gardees.append(valeur)
+    return sorted(valeurs_gardees)
 
 
 def contient_un_de(serie, choix, separateur):
     """Vrai si la case contient au moins une des valeurs choisies (comparaison exacte)."""
     choix = set(choix)
-    return serie.str.split(separateur).apply(
-        lambda liste: any(v.strip() in choix for v in liste) if isinstance(liste, list) else False
-    )
+    resultats = []
+    for case in serie:
+        trouve = False
+        for valeur in str(case).split(separateur):
+            if valeur.strip() in choix:
+                trouve = True
+                break
+        resultats.append(trouve)
+    return pd.Series(resultats, index=serie.index)
 
 
 def duree_lisible(minutes):
@@ -233,10 +262,22 @@ def duree_lisible(minutes):
 
 
 def genres_fr(genres):
-    return ", ".join(GENRES_FR.get(g, g) for g in genres.split(",") if g)
+    genres_traduits = []
+    for genre in genres.split(","):
+        if genre:
+            genres_traduits.append(traduire_genre(genre))
+    return ", ".join(genres_traduits)
 
 
-df = charger_donnees(FICHIER)
+def traduire_genre(genre):
+    return GENRES_FR.get(genre, genre)
+
+
+df = charger_donnees(FICHIER, FICHIER.stat().st_mtime)
+if FICHIER_DATE.exists():
+    date_catalogue = FICHIER_DATE.read_text(encoding="utf-8").strip()
+else:
+    date_catalogue = "date inconnue"
 
 if "film_choisi" not in st.session_state:
     st.session_state["film_choisi"] = None
@@ -258,7 +299,8 @@ def recommander(tconst, films_autorises, tirage=0):
     """
     position = df[df["tconst"] == tconst].index[0]                      # Position du film choisi
     # 300 voisins : assez pour qu'il en reste après des filtres stricts (un réalisateur, un pays…)
-    distances, indices = neighbors.kneighbors(X.iloc[[position]], n_neighbors=301)
+    nombre_voisins = min(301, len(X))                                   # jamais plus que le catalogue
+    distances, indices = neighbors.kneighbors(X.iloc[[position]], n_neighbors=nombre_voisins)
     positions_voisins = indices[0][1:]                                  # On retire le film lui-même
     voisins = df.iloc[positions_voisins]                                # Les voisins, du plus proche au plus loin
     voisins = voisins[voisins["tconst"].isin(films_autorises["tconst"])]  # On ne garde que ceux qui passent les filtres
@@ -310,7 +352,10 @@ salle = SALLES[emotion]
 with st.sidebar:
     st.markdown("## 🎟️ Affiner ma séance")
 
-    autres = [c for c in SALLES if c != emotion]
+    autres = []
+    for cle_salle in SALLES:
+        if cle_salle != emotion:
+            autres.append(cle_salle)
     emotion_2 = st.pills(
         "Une 2e émotion ? (optionnel)",
         options=autres,
@@ -325,11 +370,11 @@ with st.sidebar:
         (int(df["annee_sortie"].min()), int(df["annee_sortie"].max())),
     )
 
-    note_min = st.slider("⭐ Note minimale", 7.5, 10.0, 7.5, 0.1)
+    note_min = st.slider("⭐ Note minimale", NOTE_MINIMALE, 10.0, NOTE_MINIMALE, 0.1)
 
     genres_choisis = st.multiselect(
         "🎭 Genres", options["genres"],
-        format_func=lambda g: GENRES_FR.get(g, g), placeholder="Tous les genres",
+        format_func=traduire_genre, placeholder="Tous les genres",
     )
     realisateurs_choisis = st.multiselect(
         "🎬 Réalisateurs / réalisatrices", options["realisateurs"],
@@ -504,7 +549,7 @@ def fiche(tconst):
             "- le modèle ne sait pas **de quoi parle** un film : deux drames de la même époque se "
             "ressemblent pour lui, même si l'un se passe en prison et l'autre sur la route ;",
             "- le genre n'est qu'une approximation de l'émotion : un film d'animation n'est pas toujours drôle ;",
-            "- les films très récents, absents de la base TMDB, n'ont ni affiche ni langue : ils sont moins bien comparés.",
+            "- quelques films très récents n'ont pas encore de fiche TMDB : sans langue, ils sont moins bien comparés.",
             "",
             "*Piste d'amélioration : comparer aussi les résumés des films (TF-IDF et distance cosinus).*",
         ]
@@ -543,11 +588,11 @@ if selection.empty:
     st.stop()
 
 # Recherche directe d'un film
+libelles = libelles_recherche(df)
 choix = st.selectbox(
     "🔎 Vous avez un film en tête ?",
     options=df.sort_values(["annee_sortie", "score"], ascending=False)["tconst"],   # Les plus récents d'abord
-    format_func=lambda t: f"{df.loc[df['tconst'] == t, 'titre_affiche'].iloc[0]} "
-                         f"({df.loc[df['tconst'] == t, 'annee_sortie'].iloc[0]})",
+    format_func=libelles.get,
     index=None,
     placeholder="Tapez un titre…",
     key="recherche",
@@ -568,8 +613,8 @@ rangee("🎞️ Les grands classiques (avant 1970)",
        selection[selection["annee_sortie"] < 1970].sort_values("score", ascending=False), cle="classiques")
 rangee("🇫🇷 Productions et coproductions françaises",
        selection[selection["film_francais"]].sort_values("score", ascending=False), cle="fr")
-rangee("💎 Pépites méconnues (moins de 7 500 votes)",
-       selection[selection["nombre_votes"] < 7500].sort_values("note_moyenne", ascending=False), cle="pepites")
+rangee("💎 Pépites méconnues (moins de 5 000 votes)",
+       selection[selection["nombre_votes"] < 5000].sort_values("note_moyenne", ascending=False), cle="pepites")
 
 
-st.caption("Sources : IMDb et TMDB · données du 19/11/2026 · Grand Angle, Groupe 3")
+st.caption(f"Sources : IMDb et TMDB · {len(df)} films · catalogue mis à jour le {date_catalogue} · Grand Angle, Groupe 3")
